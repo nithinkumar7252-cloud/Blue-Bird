@@ -1,0 +1,25 @@
+# Android Studio / Gradle
+BlueBirdDroneApp/.gradle/
+BlueBirdDroneApp/local.properties
+BlueBirdDroneApp/.idea/
+BlueBirdDroneApp/build/
+BlueBirdDroneApp/app/build/
+*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Arduino / PlatformIO temporary files
+build/
+.pio/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
