@@ -66,6 +66,7 @@ dependencies {
 
     implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.usb.serial)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

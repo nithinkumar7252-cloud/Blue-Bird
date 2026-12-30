@@ -68,18 +68,8 @@ class DroneControllerClient {
                     if (!response.isSuccessful) {
                         error("HTTP ${response.code}: $body")
                     }
-                    val parts = body.split(',')
-                    val state = when (parts.firstOrNull()?.uppercase()) {
-                        "ARMED" -> FlightState.ARMED
-                        "LOCKED" -> FlightState.LOCKED
-                        else -> FlightState.DISARMED
-                    }
-                    val thr = parts.getOrNull(1)?.toIntOrNull() ?: frame.thr
-                    ControlReply(
-                        flightState = state,
-                        throttleUs = thr.coerceIn(DroneConstants.THR_MIN, DroneConstants.THR_MAX),
-                        latencyMs = latencyMs
-                    )
+                    TelemetryParser.parseReply(body, frame.thr, latencyMs)
+                        ?: error("Unexpected reply: $body")
                 }
             }
         }

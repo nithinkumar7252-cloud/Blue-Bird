@@ -1,21 +1,58 @@
-// ESP32 -> KK2.1.5 Wi-Fi Drone Controller Bridge (Upgraded)
-// Libraries: ESP32 board package + ESP32Servo (Preferences is built-in)
-// Wi-Fi AP: "DRONE_CONTROLLER" (verified with ESP32_verification.ino)
-// Phone / App: connect to Wi-Fi "DRONE_CONTROLLER", target http://192.168.4.1
+// ESP32 -> KK2.1.5 Drone Controller Bridge (Wi-Fi HTTP + 433 MHz Telemetry)
+// Required Libraries: ESP32 board package + ESP32Servo (Wire & Preferences are built-in)
+// Optional Sensor Libraries (auto-enabled when installed in Arduino IDE):
+//   - Adafruit BMP085 Library      (for BMP180 barometer altitude)
+//   - Adafruit_VL53L0X             (for VL53L0X 0-2m ToF ground height)
+//   - QMC5883LCompass              (for M100-5883 compass heading)
 //
-// Wiring (see 02_Circuit_Diagram.png):
+// Radio Link (3DR Single TTL MINI 433 MHz 500 mW Kit):
+//   Air Radio VCC (5V) -> 5V UBEC
+//   Air Radio GND      -> GND
+//   Air Radio TX       -> GPIO 16 (RX2)  [use 1k/2k divider if TX is 5V]
+//   Air Radio RX       -> GPIO 17 (TX2)
+//   Default baud: 57600 (8N1)
+//   IMPORTANT: Always attach the 433 MHz antenna BEFORE powering the radio!
+//
+// KK2.1.5 PWM Wiring:
 //   GPIO 25 -> AIL (Roll)
 //   GPIO 26 -> ELE (Pitch)
 //   GPIO 27 -> THR (Throttle)
 //   GPIO 14 -> RUD (Yaw)
 //   GND     -> KK2.1.5 receiver GND (-)
+//
+// Telemetry Sensors (optional, gracefully skipped if unconnected):
+//   I2C SDA -> GPIO 21, SCL -> GPIO 22  (BMP180 0x77, VL53L0X 0x29, QMC5883 0x0D)
+//   GPS TX  -> GPIO 32 (RX1), GPS RX -> GPIO 33 (TX1) @ 9600 baud (M100-5883 / TS100)
+//   0-25V Voltage Sensor 'S' -> GPIO 34 (ADC1, 5:1 divider -> max 2.52V @ 12.6V)
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESP32Servo.h>
 #include <Preferences.h>
+#include <Wire.h>
 
-// Verified Wi-Fi credentials (matching ESP32_verification.ino)
+#if __has_include(<Adafruit_BMP085.h>)
+  #include <Adafruit_BMP085.h>
+  #define HAS_BMP180_LIB 1
+#else
+  #define HAS_BMP180_LIB 0
+#endif
+
+#if __has_include(<Adafruit_VL53L0X.h>)
+  #include <Adafruit_VL53L0X.h>
+  #define HAS_VL53L0X_LIB 1
+#else
+  #define HAS_VL53L0X_LIB 0
+#endif
+
+#if __has_include(<QMC5883LCompass.h>)
+  #include <QMC5883LCompass.h>
+  #define HAS_COMPASS_LIB 1
+#else
+  #define HAS_COMPASS_LIB 0
+#endif
+
+// Verified Wi-Fi fallback credentials (matching ESP32_verification.ino)
 const char* SSID = "DRONE_CONTROLLER";
 const char* PASS = "drone12345";
 
@@ -29,9 +66,62 @@ const int TRIM_LIMIT = 100;
 const unsigned long FAILSAFE_TIMEOUT_MS = 500;
 const unsigned long GESTURE_DURATION_MS = 1500;
 
+// 433 MHz Telemetry Radio (UART2)
+const int RADIO_RX_PIN = 16;
+const int RADIO_TX_PIN = 17;
+const unsigned long RADIO_BAUD = 57600;
+
+// GPS (UART1) - M100-5883 / Radiolink TS100
+const int GPS_RX_PIN = 32;
+const int GPS_TX_PIN = 33;
+const unsigned long GPS_BAUD = 9600;
+
+// I2C & Battery Voltage Divider
+const int I2C_SDA_PIN = 21;
+const int I2C_SCL_PIN = 22;
+const int BAT_ADC_PIN = 34;
+const float BAT_DIVIDER_RATIO = 5.0f;  // Standard 0-25V sensor (30k / 7.5k = 5:1)
+const float BAT_CAL_FACTOR = 1.0f;     // Fine-tune against multimeter if needed
+
 WebServer server(80);
 Servo ch[4];
 Preferences prefs;
+HardwareSerial RadioSerial(2);
+HardwareSerial GpsSerial(1);
+
+#if HAS_BMP180_LIB
+Adafruit_BMP085 bmp;
+#endif
+#if HAS_VL53L0X_LIB
+Adafruit_VL53L0X lox;
+#endif
+#if HAS_COMPASS_LIB
+QMC5883LCompass compass;
+#endif
+
+// Sensor availability flags
+bool bmpOk = false;
+bool tofOk = false;
+bool compassOk = false;
+float bmpBaseAltM = 0.0f;
+
+// Live telemetry values
+bool altValid = false;
+float relAltM = 0.0f;
+int tofMm = -1;
+float batVoltageV = 0.0f;
+int gpsSats = 0;
+double gpsLat = 0.0;
+double gpsLon = 0.0;
+bool gpsFix = false;
+bool hdgValid = false;
+float headingDeg = 0.0f;
+
+// Serial input buffers
+String radioBuf;
+String gpsBuf;
+unsigned long lastSensorPoll = 0;
+unsigned long lastRadioTelem = 0;
 
 // Configurable per-channel trims (us) and reverse flags (saved to flash)
 int trimUs[4] = {0, 0, 0, 0};            // AIL, ELE, THR, RUD
@@ -193,7 +283,6 @@ void computeOutputs(int out[4]) {
 
   for (int i = 0; i < 4; i++) {
     int v = raw[i];
-    // Apply trim except during throttle idle (1000) or arm/disarm gesture on yaw
     if (i == 2) {
       if (armed && v > THR_MIN) v += trimUs[i];
     } else if (!(i == 3 && inGesture)) {
@@ -221,25 +310,96 @@ void gesture(int value) {
   gestureEnd = millis() + GESTURE_DURATION_MS;
 }
 
+// Compact telemetry line:
+// T,<state>,<thr>,<altM>,<tofMm>,<batV>,<sats>,<lat>,<lon>,<hdg>
+String buildTelemetryLine() {
+  String line = "T,";
+  line += stateLabel();
+  line += "," + String(thr);
+  line += "," + (altValid ? String(relAltM, 1) : String("NA"));
+  line += "," + String(tofMm);
+  line += "," + String(batVoltageV, 2);
+  line += "," + String(gpsSats);
+  line += "," + (gpsFix ? String(gpsLat, 6) : String("0"));
+  line += "," + (gpsFix ? String(gpsLon, 6) : String("0"));
+  line += "," + (hdgValid ? String(headingDeg, 0) : String("NA"));
+  return line;
+}
+
+// Shared flight-state actions (used by both HTTP and 433 MHz UART2)
+bool doArm(String& msg) {
+  if (thr > THR_MIN || locked) {
+    msg = "Cannot arm now (lower throttle / clear lock)";
+    return false;
+  }
+  armed = true;
+  lastCmd = millis();
+  gesture(1900);
+  output(true);
+#if HAS_BMP180_LIB
+  if (bmpOk) {
+    bmpBaseAltM = bmp.readAltitude();
+  }
+#endif
+  Serial.println("CMD: ARM");
+  msg = "ARMING";
+  return true;
+}
+
+bool doDisarm(String& msg) {
+  if (thr > THR_MIN) {
+    msg = "Lower throttle first";
+    return false;
+  }
+  armed = false;
+  locked = false;
+  ail = ele = rud = 1500;
+  gesture(1100);
+  output(true);
+  Serial.println("CMD: DISARM");
+  msg = "DISARMING";
+  return true;
+}
+
+void doKill() {
+  thr = THR_MIN;
+  ail = ele = rud = 1500;
+  armed = false;
+  locked = false;
+  gesture(1100);
+  output(true);
+  Serial.println("CMD: KILL");
+}
+
+void applyControlValues(int inThr, int inAil, int inEle, int inRud, bool ackUnlock) {
+  lastCmd = millis();
+  if (locked && !ackUnlock) {
+    return;
+  }
+  locked = false;
+  ail = constrain(inAil, CH_MIN, CH_MAX);
+  ele = constrain(inEle, CH_MIN, CH_MAX);
+  rud = constrain(inRud, CH_MIN, CH_MAX);
+  thr = armed ? constrain(inThr, THR_MIN, THR_MAX) : THR_MIN;
+  output();
+}
+
+// --- HTTP Handlers (Wi-Fi fallback) ---
 void handleControl() {
   if (!(server.hasArg("t") && server.hasArg("a") && server.hasArg("e") && server.hasArg("r"))) {
     return replyText(400, "BAD");
   }
-  lastCmd = millis();
-  if (locked && server.arg("k") != "1") {
-    return replyText(200, "LOCKED," + String(thr));
-  }
-  locked = false;
-  ail = constrain(server.arg("a").toInt(), CH_MIN, CH_MAX);
-  ele = constrain(server.arg("e").toInt(), CH_MIN, CH_MAX);
-  rud = constrain(server.arg("r").toInt(), CH_MIN, CH_MAX);
-  thr = armed ? constrain(server.arg("t").toInt(), THR_MIN, THR_MAX) : THR_MIN;
-  output();
-  replyText(200, String(armed ? "ARMED," : "DISARMED,") + String(thr));
+  applyControlValues(
+    server.arg("t").toInt(),
+    server.arg("a").toInt(),
+    server.arg("e").toInt(),
+    server.arg("r").toInt(),
+    server.arg("k") == "1"
+  );
+  replyText(200, buildTelemetryLine());
 }
 
 void handleVerifyControl() {
-  // Preserves compatibility with ESP32_verification.ino
   if (server.hasArg("cmd") && server.arg("cmd") == "TEST") {
     lastCmd = millis();
     Serial.println("Smartphone Connected Successfully");
@@ -250,38 +410,19 @@ void handleVerifyControl() {
 }
 
 void handleArm() {
-  if (thr > THR_MIN || locked) {
-    return replyText(409, "Cannot arm now (lower throttle / clear lock)");
-  }
-  armed = true;
-  lastCmd = millis();
-  gesture(1900);
-  output(true);
-  Serial.println("CMD: ARM");
-  replyText(200, "ARMING");
+  String msg;
+  bool ok = doArm(msg);
+  replyText(ok ? 200 : 409, msg);
 }
 
 void handleDisarm() {
-  if (thr > THR_MIN) {
-    return replyText(409, "Lower throttle first");
-  }
-  armed = false;
-  locked = false;
-  ail = ele = rud = 1500;
-  gesture(1100);
-  output(true);
-  Serial.println("CMD: DISARM");
-  replyText(200, "DISARMING");
+  String msg;
+  bool ok = doDisarm(msg);
+  replyText(ok ? 200 : 409, msg);
 }
 
 void handleKill() {
-  thr = THR_MIN;
-  ail = ele = rud = 1500;
-  armed = false;
-  locked = false;
-  gesture(1100);
-  output(true);
-  Serial.println("CMD: KILL");
+  doKill();
   replyText(200, "KILLED");
 }
 
@@ -290,27 +431,32 @@ void handleStatus() {
   computeOutputs(out);
   unsigned long now = millis();
   unsigned long age = (lastCmd == 0) ? 0 : (now - lastCmd);
-  bool failsafeActive = locked;
 
   String json = "{";
   json += "\"state\":\"" + String(stateLabel()) + "\",";
   json += "\"armed\":" + String(armed ? "true" : "false") + ",";
   json += "\"locked\":" + String(locked ? "true" : "false") + ",";
-  json += "\"failsafe\":" + String(failsafeActive ? "true" : "false") + ",";
   json += "\"uptimeMs\":" + String(now) + ",";
   json += "\"lastCmdAgeMs\":" + String(age) + ",";
-  json += "\"hasCmd\":" + String(lastCmd > 0 ? "true" : "false") + ",";
   json += "\"clients\":" + String(WiFi.softAPgetStationNum()) + ",";
   json += "\"channels\":{\"ail\":" + String(ail) + ",\"ele\":" + String(ele) +
           ",\"thr\":" + String(thr) + ",\"rud\":" + String(rud) + "},";
   json += "\"out\":{\"ail\":" + String(out[0]) + ",\"ele\":" + String(out[1]) +
           ",\"thr\":" + String(out[2]) + ",\"rud\":" + String(out[3]) + "},";
-  json += "\"trim\":{\"ail\":" + String(trimUs[0]) + ",\"ele\":" + String(trimUs[1]) +
-          ",\"thr\":" + String(trimUs[2]) + ",\"rud\":" + String(trimUs[3]) + "},";
-  json += "\"rev\":{\"ail\":" + String(revCh[0] ? "true" : "false") +
-          ",\"ele\":" + String(revCh[1] ? "true" : "false") +
-          ",\"thr\":" + String(revCh[2] ? "true" : "false") +
-          ",\"rud\":" + String(revCh[3] ? "true" : "false") + "},";
+  json += "\"telemetry\":{";
+  json += "\"altM\":" + (altValid ? String(relAltM, 1) : String("null")) + ",";
+  json += "\"tofMm\":" + String(tofMm) + ",";
+  json += "\"batV\":" + String(batVoltageV, 2) + ",";
+  json += "\"sats\":" + String(gpsSats) + ",";
+  json += "\"gpsFix\":" + String(gpsFix ? "true" : "false") + ",";
+  json += "\"lat\":" + String(gpsLat, 6) + ",";
+  json += "\"lon\":" + String(gpsLon, 6) + ",";
+  json += "\"hdg\":" + (hdgValid ? String(headingDeg, 0) : String("null"));
+  json += "},";
+  json += "\"sensors\":{\"bmp180\":" + String(bmpOk ? "true" : "false") +
+          ",\"vl53l0x\":" + String(tofOk ? "true" : "false") +
+          ",\"compass\":" + String(compassOk ? "true" : "false") + "},";
+  json += "\"radioBaud\":" + String(RADIO_BAUD) + ",";
   json += "\"thrMax\":" + String(THR_MAX) + ",";
   json += "\"failsafeTimeoutMs\":" + String(FAILSAFE_TIMEOUT_MS) + ",";
   json += "\"ssid\":\"" + String(SSID) + "\",";
@@ -364,26 +510,213 @@ void handleNotFound() {
   replyText(404, "Not found");
 }
 
+// --- 433 MHz UART2 Command Parser ---
+void handleRadioLine(const String& raw) {
+  String line = raw;
+  line.trim();
+  if (line.length() == 0) return;
+
+  char cmd = line.charAt(0);
+  if (cmd == 'C' && line.length() > 2 && line.charAt(1) == ',') {
+    // Format: C,<thr>,<ail>,<ele>,<rud>,<k>
+    int p1 = line.indexOf(',', 2);
+    int p2 = (p1 > 0) ? line.indexOf(',', p1 + 1) : -1;
+    int p3 = (p2 > 0) ? line.indexOf(',', p2 + 1) : -1;
+    int p4 = (p3 > 0) ? line.indexOf(',', p3 + 1) : -1;
+    if (p1 > 0 && p2 > 0 && p3 > 0) {
+      int inThr = line.substring(2, p1).toInt();
+      int inAil = line.substring(p1 + 1, p2).toInt();
+      int inEle = line.substring(p2 + 1, p3).toInt();
+      int inRud = (p4 > 0) ? line.substring(p3 + 1, p4).toInt() : line.substring(p3 + 1).toInt();
+      bool ack = (p4 > 0) && (line.substring(p4 + 1).toInt() == 1);
+      applyControlValues(inThr, inAil, inEle, inRud, ack);
+      RadioSerial.println(buildTelemetryLine());
+    }
+  } else if (cmd == 'A') {
+    String msg;
+    bool ok = doArm(msg);
+    RadioSerial.println(ok ? "OK,ARMING" : ("ERR," + msg));
+  } else if (cmd == 'D') {
+    String msg;
+    bool ok = doDisarm(msg);
+    RadioSerial.println(ok ? "OK,DISARMING" : ("ERR," + msg));
+  } else if (cmd == 'K') {
+    doKill();
+    RadioSerial.println("OK,KILLED");
+  } else if (cmd == 'P') {
+    lastCmd = millis();
+    RadioSerial.println("OK,433MHZ_READY");
+  }
+}
+
+void pollRadio() {
+  while (RadioSerial.available()) {
+    char c = (char)RadioSerial.read();
+    if (c == '\n') {
+      handleRadioLine(radioBuf);
+      radioBuf = "";
+    } else if (c != '\r' && radioBuf.length() < 96) {
+      radioBuf += c;
+    }
+  }
+}
+
+// --- Lightweight NMEA $GxGGA parser (no external library needed) ---
+double nmeaToDecimal(const String& coord, const String& hemi) {
+  if (coord.length() < 4) return 0.0;
+  int dot = coord.indexOf('.');
+  if (dot < 3) return 0.0;
+  int degLen = dot - 2;
+  double deg = coord.substring(0, degLen).toDouble();
+  double mins = coord.substring(degLen).toDouble();
+  double val = deg + (mins / 60.0);
+  if (hemi == "S" || hemi == "W") val = -val;
+  return val;
+}
+
+void parseGgaSentence(const String& s) {
+  // Split up to 10 comma-separated fields
+  String fields[10];
+  int start = 0;
+  int idx = 0;
+  while (idx < 10) {
+    int comma = s.indexOf(',', start);
+    if (comma < 0) {
+      fields[idx++] = s.substring(start);
+      break;
+    }
+    fields[idx++] = s.substring(start, comma);
+    start = comma + 1;
+  }
+  if (idx < 8) return;
+  int fixQuality = fields[6].toInt();
+  gpsSats = fields[7].toInt();
+  gpsFix = (fixQuality > 0);
+  if (gpsFix && fields[2].length() > 0 && fields[4].length() > 0) {
+    gpsLat = nmeaToDecimal(fields[2], fields[3]);
+    gpsLon = nmeaToDecimal(fields[4], fields[5]);
+  }
+}
+
+void pollGps() {
+  while (GpsSerial.available()) {
+    char c = (char)GpsSerial.read();
+    if (c == '\n') {
+      gpsBuf.trim();
+      if (gpsBuf.startsWith("$GPGGA") || gpsBuf.startsWith("$GNGGA")) {
+        parseGgaSentence(gpsBuf);
+      }
+      gpsBuf = "";
+    } else if (c != '\r' && gpsBuf.length() < 120) {
+      gpsBuf += c;
+    }
+  }
+}
+
+// --- Battery + I2C Sensors ---
+void initSensors() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  pinMode(BAT_ADC_PIN, INPUT);
+
+#if HAS_BMP180_LIB
+  bmpOk = bmp.begin();
+  if (bmpOk) {
+    bmpBaseAltM = bmp.readAltitude();
+    altValid = true;
+    Serial.println("Sensor OK: BMP180");
+  } else {
+    Serial.println("Sensor not detected: BMP180");
+  }
+#endif
+
+#if HAS_VL53L0X_LIB
+  tofOk = lox.begin(0x29, false, &Wire);
+  if (tofOk) {
+    Serial.println("Sensor OK: VL53L0X");
+  } else {
+    Serial.println("Sensor not detected: VL53L0X");
+  }
+#endif
+
+#if HAS_COMPASS_LIB
+  Wire.beginTransmission(0x0D);
+  compassOk = (Wire.endTransmission() == 0);
+  if (compassOk) {
+    compass.init();
+    Serial.println("Sensor OK: QMC5883 Compass");
+  } else {
+    Serial.println("Sensor not detected: QMC5883 Compass");
+  }
+#endif
+}
+
+void pollSensors() {
+  // 0-25V resistor divider on GPIO 34 (input-only ADC1, Wi-Fi safe)
+  uint32_t mv = analogReadMilliVolts(BAT_ADC_PIN);
+  float rawV = (mv / 1000.0f) * BAT_DIVIDER_RATIO * BAT_CAL_FACTOR;
+  if (batVoltageV < 0.1f) {
+    batVoltageV = rawV;
+  } else {
+    batVoltageV = batVoltageV * 0.8f + rawV * 0.2f;  // smooth jitter
+  }
+
+#if HAS_BMP180_LIB
+  if (bmpOk) {
+    relAltM = bmp.readAltitude() - bmpBaseAltM;
+    altValid = true;
+  }
+#endif
+
+#if HAS_VL53L0X_LIB
+  if (tofOk) {
+    VL53L0X_RangingMeasurementData_t measure;
+    lox.rangingTest(&measure, false);
+    if (measure.RangeStatus != 4 && measure.RangeMilliMeter <= 2000) {
+      tofMm = measure.RangeMilliMeter;
+    } else {
+      tofMm = -1;
+    }
+  }
+#endif
+
+#if HAS_COMPASS_LIB
+  if (compassOk) {
+    compass.read();
+    int az = compass.getAzimuth();
+    headingDeg = (az < 0) ? (az + 360.0f) : (float)az;
+    hdgValid = true;
+  }
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
 
   loadConfig();
 
-  // Attach PWM channels safely at neutral / idle before starting Wi-Fi
+  // Attach PWM channels safely at neutral / idle before starting radios
   for (int i = 0; i < 4; i++) {
     ch[i].setPeriodHertz(50);
     ch[i].attach(PINS[i], 900, 2100);
   }
   output(true);
 
+  // Start 433 MHz Telemetry Radio (UART2) & GPS (UART1)
+  RadioSerial.begin(RADIO_BAUD, SERIAL_8N1, RADIO_RX_PIN, RADIO_TX_PIN);
+  GpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+
+  initSensors();
+
+  // Keep Wi-Fi AP alive as bench-test fallback
   WiFi.mode(WIFI_AP);
-  WiFi.setSleep(false);  // minimize Wi-Fi latency spikes for control loop
-  WiFi.softAP(SSID, PASS, 1, 0, 1);  // channel 1, visible, 1 phone max
+  WiFi.setSleep(false);
+  WiFi.softAP(SSID, PASS, 1, 0, 1);
 
   Serial.println("=================================");
   Serial.println("Blue Bird Drone Controller Ready");
-  Serial.print("SSID: "); Serial.println(SSID);
+  Serial.print("433 MHz UART2: "); Serial.print(RADIO_BAUD); Serial.println(" baud");
+  Serial.print("Wi-Fi Fallback SSID: "); Serial.println(SSID);
   Serial.print("IP Address: "); Serial.println(WiFi.softAPIP());
   Serial.println("=================================");
 
@@ -403,12 +736,27 @@ void setup() {
   server.onNotFound(handleNotFound);
 
   server.begin();
-  Serial.println("HTTP Server Started on port 80");
 }
 
 void loop() {
   server.handleClient();
+  pollRadio();
+  pollGps();
+
   unsigned long now = millis();
+
+  if (now - lastSensorPoll >= 100) {
+    lastSensorPoll = now;
+    pollSensors();
+  }
+
+  // Push heartbeat telemetry at 2 Hz when idle so app sees live sensors before arming
+  if (now - lastRadioTelem >= 500) {
+    lastRadioTelem = now;
+    if (now - lastCmd > 250) {
+      RadioSerial.println(buildTelemetryLine());
+    }
+  }
 
   // Link-loss failsafe: center sticks and ramp throttle down 100 us/s
   if (armed && (now - lastCmd > FAILSAFE_TIMEOUT_MS)) {

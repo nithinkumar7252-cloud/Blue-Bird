@@ -1,7 +1,8 @@
 package com.bluebird.drone.ui
 
+import android.app.Application
 import android.net.Network
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bluebird.drone.data.ConnectionState
 import com.bluebird.drone.data.ControlFrame
@@ -9,6 +10,9 @@ import com.bluebird.drone.data.DroneConstants
 import com.bluebird.drone.data.DroneControllerClient
 import com.bluebird.drone.data.DroneUiState
 import com.bluebird.drone.data.FlightState
+import com.bluebird.drone.data.LinkMode
+import com.bluebird.drone.data.TelemetryParser
+import com.bluebird.drone.data.UsbSerialClient
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,9 +22,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-class DroneViewModel : ViewModel() {
+class DroneViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val client = DroneControllerClient()
+    private val wifiClient = DroneControllerClient()
+    private val usbClient = UsbSerialClient(application.applicationContext) { connected, deviceName, message ->
+        onUsbStatusChanged(connected, deviceName, message)
+    }
 
     private val _uiState = MutableStateFlow(DroneUiState())
     val uiState: StateFlow<DroneUiState> = _uiState.asStateFlow()
@@ -43,12 +50,49 @@ class DroneViewModel : ViewModel() {
     private var controlLoopJob: Job? = null
     private var consecutiveMisses = 0
     private var wasArmedBeforeDisconnect = false
+    private var homeLat: Double? = null
+    private var homeLon: Double? = null
 
     fun onWifiNetworkChanged(network: Network?) {
-        client.updateSocketFactory(network?.socketFactory)
+        wifiClient.updateSocketFactory(network?.socketFactory)
         _uiState.update { state ->
             state.copy(wifiBound = network != null)
         }
+    }
+
+    private fun onUsbStatusChanged(connected: Boolean, deviceName: String?, message: String) {
+        _uiState.update { state ->
+            if (state.linkMode != LinkMode.USB_433MHZ) {
+                return@update state.copy(usbDeviceName = deviceName)
+            }
+            val armedLoss = !connected && (
+                wasArmedBeforeDisconnect ||
+                    state.flightState == FlightState.ARMED ||
+                    state.flightState == FlightState.LOCKED
+                )
+            state.copy(
+                usbDeviceName = deviceName,
+                connectionState = if (connected) ConnectionState.CONNECTING else ConnectionState.DISCONNECTED,
+                latencyMs = if (connected) state.latencyMs else null,
+                failsafeActive = if (connected) state.failsafeActive else armedLoss,
+                linkLostWhileArmed = if (connected) state.linkLostWhileArmed else armedLoss,
+                statusMessage = message
+            )
+        }
+    }
+
+    fun startUsbTransport() {
+        if (_uiState.value.linkMode == LinkMode.USB_433MHZ) {
+            usbClient.start()
+        }
+    }
+
+    fun stopUsbTransport() {
+        usbClient.stop()
+    }
+
+    fun reconnectUsb() {
+        usbClient.openFirstAvailablePort()
     }
 
     fun startControlLoop() {
@@ -62,7 +106,12 @@ class DroneViewModel : ViewModel() {
                     rud = liveRud
                 )
                 val ackUnlock = pendingAckUnlock
-                val result = client.sendControl(frame, ackUnlock)
+                val activeMode = _uiState.value.linkMode
+
+                val result = when (activeMode) {
+                    LinkMode.USB_433MHZ -> usbClient.sendControl(frame, ackUnlock)
+                    LinkMode.WIFI_HTTP -> wifiClient.sendControl(frame, ackUnlock)
+                }
 
                 result.onSuccess { reply ->
                     consecutiveMisses = 0
@@ -78,16 +127,25 @@ class DroneViewModel : ViewModel() {
                         liveEle = DroneConstants.CH_CENTER
                         liveRud = DroneConstants.CH_CENTER
                     } else if (reply.flightState == FlightState.DISARMED && liveThr != DroneConstants.THR_MIN) {
-                        // Keep UI aligned when ESP32 forces idle while disarmed
                         liveThr = DroneConstants.THR_MIN
+                    }
+
+                    val telem = reply.telemetry
+                    val hasFix = telem.latitude != 0.0 || telem.longitude != 0.0
+                    if (hasFix && (homeLat == null || (!wasArmedBeforeDisconnect && reply.flightState == FlightState.ARMED))) {
+                        homeLat = telem.latitude
+                        homeLon = telem.longitude
+                    }
+                    val distHome = if (hasFix && homeLat != null && homeLon != null) {
+                        TelemetryParser.haversineMeters(homeLat!!, homeLon!!, telem.latitude, telem.longitude)
+                    } else {
+                        null
                     }
 
                     wasArmedBeforeDisconnect = (reply.flightState == FlightState.ARMED || enteringLock)
 
                     _uiState.update { state ->
-                        val syncBump = if (enteringLock && !state.failsafeActive) {
-                            state.pendingThrottleSyncToken + 1
-                        } else if (enteringLock && state.espThrottleUs != reply.throttleUs) {
+                        val syncBump = if (enteringLock && (!state.failsafeActive || state.espThrottleUs != reply.throttleUs)) {
                             state.pendingThrottleSyncToken + 1
                         } else {
                             state.pendingThrottleSyncToken
@@ -101,6 +159,12 @@ class DroneViewModel : ViewModel() {
                             ail = liveAil,
                             ele = liveEle,
                             rud = liveRud,
+                            altitudeM = telem.altitudeM ?: state.altitudeM,
+                            tofMm = telem.tofMm,
+                            batteryVoltageV = telem.batteryVoltageV ?: state.batteryVoltageV,
+                            gpsSats = telem.gpsSats,
+                            distanceFromHomeM = distHome ?: state.distanceFromHomeM,
+                            headingDeg = telem.headingDeg ?: state.headingDeg,
                             failsafeActive = enteringLock,
                             linkLostWhileArmed = enteringLock,
                             pendingThrottleSyncToken = syncBump,
@@ -128,9 +192,12 @@ class DroneViewModel : ViewModel() {
                         }
                     } else if (consecutiveMisses == 1 && _uiState.value.connectionState == ConnectionState.CONNECTING) {
                         _uiState.update { state ->
-                            state.copy(
-                                statusMessage = "Connecting to ${state.baseUrl}..."
-                            )
+                            val target = if (state.linkMode == LinkMode.USB_433MHZ) {
+                                "433 MHz USB @ ${state.baudRate}"
+                            } else {
+                                state.baseUrl
+                            }
+                            state.copy(statusMessage = "Connecting to $target...")
                         }
                     }
                 }
@@ -164,7 +231,12 @@ class DroneViewModel : ViewModel() {
     fun arm() {
         if (!_uiState.value.canArm) return
         viewModelScope.launch {
-            client.arm().onSuccess { msg ->
+            val res = if (_uiState.value.linkMode == LinkMode.USB_433MHZ) {
+                usbClient.arm()
+            } else {
+                wifiClient.arm()
+            }
+            res.onSuccess { msg ->
                 _uiState.update {
                     it.copy(
                         flightState = FlightState.ARMED,
@@ -183,7 +255,12 @@ class DroneViewModel : ViewModel() {
         if (!_uiState.value.canDisarm) return
         pendingAckUnlock = false
         viewModelScope.launch {
-            client.disarm().onSuccess { msg ->
+            val res = if (_uiState.value.linkMode == LinkMode.USB_433MHZ) {
+                usbClient.disarm()
+            } else {
+                wifiClient.disarm()
+            }
+            res.onSuccess { msg ->
                 wasArmedBeforeDisconnect = false
                 _uiState.update {
                     it.copy(
@@ -202,7 +279,7 @@ class DroneViewModel : ViewModel() {
     }
 
     fun kill() {
-        // Immediately zero local sticks before network round-trip
+        // Immediately zero local sticks before round-trip
         liveThr = DroneConstants.THR_MIN
         liveAil = DroneConstants.CH_CENTER
         liveEle = DroneConstants.CH_CENTER
@@ -225,7 +302,12 @@ class DroneViewModel : ViewModel() {
         }
 
         viewModelScope.launch {
-            client.kill().onSuccess { msg ->
+            val res = if (_uiState.value.linkMode == LinkMode.USB_433MHZ) {
+                usbClient.kill()
+            } else {
+                wifiClient.kill()
+            }
+            res.onSuccess { msg ->
                 _uiState.update { it.copy(statusMessage = msg) }
             }.onFailure { err ->
                 _uiState.update {
@@ -236,7 +318,6 @@ class DroneViewModel : ViewModel() {
     }
 
     fun clearFailsafeLock() {
-        // Sync local throttle to ESP32's current throttle and send k=1 on next control packet
         val syncedThr = _uiState.value.espThrottleUs.coerceIn(
             DroneConstants.THR_MIN,
             DroneConstants.THR_MAX
@@ -258,22 +339,40 @@ class DroneViewModel : ViewModel() {
         }
     }
 
-    fun updateBaseUrl(newUrl: String) {
-        client.setBaseUrl(newUrl)
+    fun updateConnectionSettings(mode: LinkMode, baseUrl: String, baudRate: Int) {
+        wifiClient.setBaseUrl(baseUrl)
+        usbClient.setBaudRate(baudRate)
         consecutiveMisses = 0
+        if (mode == LinkMode.USB_433MHZ) {
+            usbClient.start()
+        } else {
+            usbClient.stop()
+        }
         _uiState.update {
             it.copy(
-                baseUrl = client.getBaseUrl(),
+                linkMode = mode,
+                baseUrl = wifiClient.getBaseUrl(),
+                baudRate = usbClient.getBaudRate(),
                 connectionState = ConnectionState.CONNECTING,
-                statusMessage = "Connecting to ${client.getBaseUrl()}..."
+                latencyMs = null,
+                statusMessage = if (mode == LinkMode.USB_433MHZ) {
+                    "Connecting via 433 MHz USB @ ${usbClient.getBaudRate()}..."
+                } else {
+                    "Connecting to ${wifiClient.getBaseUrl()}..."
+                }
             )
         }
     }
 
-    fun runConnectionTest(onResult: (String) -> Unit) {
+    fun runConnectionTest(mode: LinkMode, onResult: (String) -> Unit) {
         viewModelScope.launch {
-            client.testConnection()
-                .onSuccess { onResult(it) }
+            val res = if (mode == LinkMode.USB_433MHZ) {
+                if (!usbClient.isOpen()) usbClient.openFirstAvailablePort()
+                usbClient.testConnection()
+            } else {
+                wifiClient.testConnection()
+            }
+            res.onSuccess { onResult(it) }
                 .onFailure { onResult("Error: ${it.message ?: "Unreachable"}") }
         }
     }
@@ -281,5 +380,6 @@ class DroneViewModel : ViewModel() {
     override fun onCleared() {
         super.onCleared()
         stopControlLoop()
+        usbClient.stop()
     }
 }

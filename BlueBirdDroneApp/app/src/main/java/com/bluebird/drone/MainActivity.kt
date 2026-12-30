@@ -38,8 +38,9 @@ class MainActivity : ComponentActivity() {
                     onDisarm = viewModel::disarm,
                     onKill = viewModel::kill,
                     onClearLock = viewModel::clearFailsafeLock,
-                    onSaveBaseUrl = viewModel::updateBaseUrl,
-                    onTestConnection = viewModel::runConnectionTest
+                    onSaveSettings = viewModel::updateConnectionSettings,
+                    onTestConnection = viewModel::runConnectionTest,
+                    onReconnectUsb = viewModel::reconnectUsb
                 )
             }
         }
@@ -49,12 +50,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         hideSystemBars()
         wifiBinder.start()
+        viewModel.startUsbTransport()
         viewModel.startControlLoop()
     }
 
     override fun onPause() {
         // Stopping the 20 Hz loop triggers ESP32 failsafe automatically if armed
         viewModel.stopControlLoop()
+        viewModel.stopUsbTransport()
         wifiBinder.stop()
         super.onPause()
     }
